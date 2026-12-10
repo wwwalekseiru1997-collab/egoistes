@@ -1,0 +1,4 @@
+__pycache__/
+*.tmp.mp4
+*.wav
+tiktok/video/
