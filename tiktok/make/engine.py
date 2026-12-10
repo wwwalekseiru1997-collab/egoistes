@@ -12,8 +12,7 @@ import wave
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-W, H, FPS, SR = 1080, 1920, 25, 22050
-VOICE = os.environ.get("VOICE_MODEL", "/tmp/claude-0/s/918806570554/scratchpad/voices/ru_RU-dmitri-medium.onnx")
+W, H, FPS, SR = 1080, 1920, 25, 24000
 
 BG = (11, 10, 8)
 PANEL = (22, 20, 16)
@@ -45,7 +44,7 @@ def disp(s):
 
 SPEAK = {"RSI": "эр-эс-ай", "SMA": "простая средняя", "EMA": "экспоненциальная средняя", "MACD": "мак-ди",
          "OTC": "оу ти си", "CALL": "колл", "PUT": "пут", "М15": "эм пятнадцать", "М5": "эм пять", "М1": "эм один",
-         "Н1": "час", "Exoption": "Экс-опшен"}
+         "Н1": "час", "Exoption": "Эксопшен"}
 
 
 def say(s):
@@ -75,21 +74,57 @@ def wrap(text, fnt, maxw):
 
 # ---------- звук ----------
 
-_voice = None
+EDGE_VOICE = os.environ.get("EDGE_VOICE", "ru-RU-DmitryNeural")
+CACHE = os.environ.get("TTS_CACHE", "/tmp/claude-0/s/918806570554/scratchpad/tts_cache")
 
 
-def tts(text):
-    global _voice
-    from piper_tts import PiperVoice, SynthesisConfig
-    if _voice is None:
-        _voice = PiperVoice.load(VOICE)
-    cfg = SynthesisConfig(length_scale=1.22)
-    parts = [c.audio_float_array for c in _voice.synthesize(text, cfg)]
-    a = np.concatenate(parts).astype(np.float32)
-    nz = np.where(np.abs(a) > 0.01)[0]
-    if len(nz):
-        a = a[max(0, nz[0] - 400): nz[-1] + 1500]
-    return a
+def tts_segment(text, voice=None):
+    """Озвучивает кусок текста бесплатным голосом Microsoft Edge одним запросом.
+
+    Возвращает (звук, [(начало, конец) каждой фразы в секундах]). Результат лежит в кэше.
+    """
+    import asyncio
+    import hashlib
+    import json
+    import time
+    import edge_tts
+    voice = voice or EDGE_VOICE
+    os.makedirs(CACHE, exist_ok=True)
+    path = os.path.join(CACHE, hashlib.sha1(f"{voice}|{text}".encode()).hexdigest())
+    if not (os.path.exists(path + ".json") and os.path.getsize(path + ".mp3") > 1000):
+        os.environ.setdefault("SSL_CERT_FILE", "/root/.ccr/ca-bundle.crt")
+        proxy = os.environ.get("HTTPS_PROXY")
+        tmp = f"{path}.{os.getpid()}.tmp"
+
+        async def fetch(rate):
+            bounds = []
+            with open(tmp, "wb") as f:
+                async for ch in edge_tts.Communicate(text, voice, rate=rate, proxy=proxy).stream():
+                    if ch["type"] == "audio":
+                        f.write(ch["data"])
+                    elif ch["type"] == "SentenceBoundary":
+                        bounds.append((ch["offset"] / 1e7, (ch["offset"] + ch["duration"]) / 1e7))
+            return bounds
+
+        # сервис иногда обрывает запрос; повтор с чуть другой скоростью обычно проходит
+        for attempt in range(60):
+            try:
+                bounds = asyncio.run(asyncio.wait_for(fetch(("+0%", "+1%", "-1%", "+2%")[attempt % 4]), 30))
+                if os.path.getsize(tmp) > 1000:
+                    os.replace(tmp, path + ".mp3")
+                    with open(path + ".json", "w") as f:
+                        json.dump(bounds, f)
+                    break
+            except Exception:
+                pass
+            time.sleep(1 + min(attempt, 10))
+        else:
+            raise RuntimeError("не удалось озвучить: " + text)
+    with open(path + ".json") as f:
+        bounds = json.load(f)
+    raw = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", path + ".mp3", "-f", "f32le", "-ac", "1", "-ar", str(SR), "-"],
+                         capture_output=True, check=True).stdout
+    return np.frombuffer(raw, dtype=np.float32).copy(), bounds
 
 
 def music(dur):
@@ -112,7 +147,7 @@ def music(dur):
 
 # ---------- раскадровка ----------
 
-AD_SAY = ("Отработать это без риска можно на демо-счёте Экс-опшен. Десять тысяч виртуальных долларов, "
+AD_SAY = ("Отработать это без риска можно на демо-счёте Эксопшен. Десять тысяч виртуальных долларов, "
           "регистрация по почте. Адрес на экране. И помни, что торговля — это всегда риск. Начинай с демо-счёта.")
 
 
@@ -134,17 +169,18 @@ def build_timeline(v):
     audio, t = [np.zeros(int(0.3 * SR), dtype=np.float32)], 0.3
     for sg in segs:
         sg["start"] = t
-        sg["sents"] = []
-        for s in sentences(sg["text"]):
-            a = tts(say(s))
-            a = a / (np.max(np.abs(a)) + 1e-6) * 0.85
-            gap = np.zeros(int(0.48 * SR), dtype=np.float32)
-            sg["sents"].append((disp(s), t, t + len(a) / SR))
-            audio += [a, gap]
-            t += (len(a) + len(gap)) / SR
-        tail = 1.8 if sg["kind"] == "ad" else 0.7
-        audio.append(np.zeros(int(tail * SR), dtype=np.float32))
-        t += int(tail * SR) / SR
+        sents = sentences(sg["text"])
+        a, bounds = tts_segment(" ".join(say(x) for x in sents))
+        a = a / (np.max(np.abs(a)) + 1e-6) * 0.85
+        if len(bounds) != len(sents):  # сервис разбил фразы иначе — делим время по длине текста
+            total, acc, bounds = sum(len(x) for x in sents), 0, []
+            for x in sents:
+                bounds.append((acc / total * len(a) / SR, (acc + len(x)) / total * len(a) / SR))
+                acc += len(x)
+        sg["sents"] = [(disp(x), t + b0, t + b1) for x, (b0, b1) in zip(sents, bounds)]
+        tail = np.zeros(int((1.8 if sg["kind"] == "ad" else 0.45) * SR), dtype=np.float32)
+        audio += [a, tail]
+        t += (len(a) + len(tail)) / SR
         sg["end"] = t
     voice = np.concatenate(audio)
     return voice + music(len(voice) / SR + 0.1)[: len(voice)], segs
